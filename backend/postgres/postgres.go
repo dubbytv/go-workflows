@@ -1018,6 +1018,25 @@ func (pb *postgresBackend) ExtendActivityTask(ctx context.Context, task *backend
 	}
 	defer tx.Rollback()
 
+	// dubbytv/go-workflows#468 -- see the identical check in
+	// backend/sqlite/sqlite.go's ExtendActivityTask for the full
+	// explanation, including why both pending_events AND history must be
+	// checked (a race against the workflow instance's own task poll, which
+	// moves a processed cancellation event out of pending_events and into
+	// history). Same fix, same mechanism, Postgres placeholder syntax.
+	var cancelPending int
+	if err := tx.QueryRowContext(ctx,
+		`SELECT (SELECT COUNT(*) FROM pending_events WHERE instance_id = $1 AND execution_id = $2 AND event_type = $3)`+
+			` + (SELECT COUNT(*) FROM history WHERE instance_id = $4 AND execution_id = $5 AND event_type = $6)`,
+		task.WorkflowInstance.InstanceID, task.WorkflowInstance.ExecutionID, history.EventType_WorkflowExecutionCanceled,
+		task.WorkflowInstance.InstanceID, task.WorkflowInstance.ExecutionID, history.EventType_WorkflowExecutionCanceled,
+	).Scan(&cancelPending); err != nil {
+		return fmt.Errorf("checking for pending cancellation: %w", err)
+	}
+	if cancelPending > 0 {
+		return fmt.Errorf("workflow instance %s was canceled: %w", task.WorkflowInstance.InstanceID, context.Canceled)
+	}
+
 	until := time.Now().Add(pb.options.ActivityLockTimeout)
 	_, err = tx.ExecContext(
 		ctx,

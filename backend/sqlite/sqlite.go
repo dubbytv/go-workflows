@@ -894,6 +894,48 @@ func (sb *sqliteBackend) ExtendActivityTask(ctx context.Context, task *backend.A
 	}
 	defer tx.Rollback()
 
+	// dubbytv/go-workflows#468 (upstream cschleiden/go-workflows#468): the
+	// activity dispatcher's own task context is deliberately a fresh
+	// context.Background() per task (see internal/worker/worker.go's
+	// dispatcher -- "Create new context to allow tasks to complete when
+	// root context is canceled"), so it never observes a workflow instance
+	// cancellation on its own. That's correct for *worker shutdown*
+	// (in-flight activities should finish gracefully), but wrong for *this
+	// instance was canceled by a caller* -- there was previously no path
+	// from CancelWorkflowInstance to an in-flight activity's own ctx.
+	//
+	// This piggybacks on the existing heartbeat mechanism instead of adding
+	// a new one: ExtendActivityTask already runs periodically
+	// (ActivityHeartbeatInterval) while an activity is executing, and
+	// internal/worker/worker.go's heartbeatTask already cancels the
+	// activity's taskCtx on ANY error from Extend, not just lock-related
+	// ones. So: if a cancellation event exists for this activity's parent
+	// instance, fail the heartbeat here -- the existing mechanism does the
+	// rest, no changes needed to the dispatcher itself.
+	//
+	// Checked against BOTH pending_events and history, not just
+	// pending_events: CompleteWorkflowTask deletes a processed event from
+	// pending_events and inserts it into history in the same transaction
+	// (confirmed by reading it directly), and the *workflow* instance's own
+	// task poll (WorkflowPollingInterval, default 200ms) races against this
+	// activity's own heartbeat check on roughly the same cadence -- an
+	// pending_events-only check missed the cancellation whenever the
+	// workflow's poll won that race and had already moved the event into
+	// history first. history is the durable, checked-second fallback that
+	// makes this correct regardless of which side of that race wins.
+	var cancelPending int
+	if err := tx.QueryRowContext(ctx,
+		"SELECT (SELECT COUNT(*) FROM `pending_events` WHERE instance_id = ? AND execution_id = ? AND event_type = ?)"+
+			" + (SELECT COUNT(*) FROM `history` WHERE instance_id = ? AND execution_id = ? AND event_type = ?)",
+		task.WorkflowInstance.InstanceID, task.WorkflowInstance.ExecutionID, history.EventType_WorkflowExecutionCanceled,
+		task.WorkflowInstance.InstanceID, task.WorkflowInstance.ExecutionID, history.EventType_WorkflowExecutionCanceled,
+	).Scan(&cancelPending); err != nil {
+		return fmt.Errorf("checking for pending cancellation: %w", err)
+	}
+	if cancelPending > 0 {
+		return fmt.Errorf("workflow instance %s was canceled: %w", task.WorkflowInstance.InstanceID, context.Canceled)
+	}
+
 	until := time.Now().Add(sb.options.ActivityLockTimeout)
 	res, err := tx.ExecContext(
 		ctx,
