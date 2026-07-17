@@ -1,0 +1,1 @@
+DROP INDEX IF EXISTS idx_instances_one_active_per_instance_id;
