@@ -445,20 +445,6 @@ func (pb *postgresBackend) GetWorkflowInstanceState(ctx context.Context, instanc
 }
 
 func createInstance(ctx context.Context, tx *sql.Tx, queue workflow.Queue, wfi *workflow.Instance, metadata *workflow.Metadata) error {
-	// Check for existing instance
-	err := tx.QueryRowContext(
-		ctx,
-		"SELECT 1 FROM instances WHERE instance_id = $1 AND state = $2 LIMIT 1",
-		wfi.InstanceID,
-		core.WorkflowInstanceStateActive).
-		Scan(new(int))
-	if err == nil {
-		return backend.ErrInstanceAlreadyExists
-	}
-	if !errors.Is(err, sql.ErrNoRows) {
-		return err
-	}
-
 	var parentInstanceID, parentExecutionID *string
 	var parentEventID *int64
 	if wfi.SubWorkflow() {
@@ -472,9 +458,24 @@ func createInstance(ctx context.Context, tx *sql.Tx, queue workflow.Queue, wfi *
 		return fmt.Errorf("marshaling metadata: %w", err)
 	}
 
-	_, err = tx.ExecContext(
+	// go-workflows#489: this used to be a check-then-insert (SELECT for an
+	// existing active row, then INSERT if none existed), which is not a
+	// hard guarantee under READ COMMITTED isolation -- two concurrent
+	// transactions can both observe no active row before either commits,
+	// producing two active instances with the same instance_id (only the
+	// (instance_id, execution_id) index existed, and both inserts satisfy
+	// it independently since execution_id differs). Fixed by making the
+	// insert itself atomic against the real invariant: the partial unique
+	// index idx_instances_one_active_per_instance_id (migration 000002)
+	// enforces "at most one active row per instance_id" in the schema
+	// itself, and ON CONFLICT ... DO NOTHING here targets that exact index
+	// (by repeating its column list and WHERE predicate) so a losing
+	// concurrent insert fails cleanly instead of racing.
+	res, err := tx.ExecContext(
 		ctx,
-		"INSERT INTO instances (queue, instance_id, execution_id, parent_instance_id, parent_execution_id, parent_schedule_event_id, metadata, state) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+		`INSERT INTO instances (queue, instance_id, execution_id, parent_instance_id, parent_execution_id, parent_schedule_event_id, metadata, state)
+		 VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+		 ON CONFLICT (instance_id) WHERE state = 0 DO NOTHING`,
 		string(queue),
 		wfi.InstanceID,
 		wfi.ExecutionID,
@@ -486,6 +487,14 @@ func createInstance(ctx context.Context, tx *sql.Tx, queue workflow.Queue, wfi *
 	)
 	if err != nil {
 		return fmt.Errorf("inserting workflow instance: %w", err)
+	}
+
+	rowsAffected, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("determining if workflow instance was inserted: %w", err)
+	}
+	if rowsAffected == 0 {
+		return backend.ErrInstanceAlreadyExists
 	}
 
 	return nil
